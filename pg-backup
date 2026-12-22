@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# Nightly encrypted Postgres backups that can be restored. Usage: pg-backup help
+set -euo pipefail
+umask 077
+export GIT_TERMINAL_PROMPT=0
+
+DRILL_PREFIX=pg_backup_drill_
+USERS=@users     # no database can be saved under this name, so the two can't collide
+
+die() { echo "pg-backup: $*" >&2; exit 2; }
+
+load_settings() {
+  local file=${PG_BACKUP_SETTINGS:-/etc/pg-backup/settings} name
+  [ -r "$file" ] || die "can't read the settings file $file"
+  PG_RUN=() SKIP_DATABASES='' SKIP_ROWS='' HEARTBEAT_URL='' ALERT_COMMAND='' MAX_FILE_MB=95
+  # shellcheck source=/dev/null
+  . "$file"
+  for name in BACKUP_DIR PASSPHRASE_FILE KEEP GIT_REMOTE GIT_BRANCH; do
+    [ -n "${!name:-}" ] || die "$name is missing in $file"
+  done
+  [[ $KEEP =~ ^[1-9][0-9]*$ ]] || die "KEEP must be a whole number, 1 or more"
+  [ -r "$PASSPHRASE_FILE" ] || die "can't read the passphrase file $PASSPHRASE_FILE"
+  [ -n "$(head -n 1 "$PASSPHRASE_FILE")" ] || die "the first line of $PASSPHRASE_FILE is empty"
+}
+
+# --- Postgres
+
+sql() { "${PG_RUN[@]}" psql -XAtq -v ON_ERROR_STOP=1 "$@"; }
+
+databases() {
+  sql -d postgres -c "select datname from pg_database
+    where datallowconn and not datistemplate and datname not like '$DRILL_PREFIX%' order by 1" </dev/null
+}
+
+dump_database() {
+  local table options=()
+  for table in $SKIP_ROWS; do options+=("--exclude-table-data=$table"); done
+  "${PG_RUN[@]}" pg_dump "${options[@]}" -d "$1" </dev/null
+}
+
+# The owners go in as comments: a dump of one database doesn't say who the database belongs to.
+dump_users() {
+  sql -d postgres -c "select format('-- createdb -O %I %I', pg_get_userbyid(datdba), datname) from pg_database
+    where datallowconn and not datistemplate and datname <> 'postgres' order by datname" </dev/null || return 1
+  "${PG_RUN[@]}" pg_dumpall --roles-only </dev/null
+}
+
+# --- Files: <night>.<database>.sql.gz.gpg
+
+encrypt() {
+  gpg --batch --quiet --yes --pinentry-mode loopback --passphrase-file "$PASSPHRASE_FILE" \
+    --symmetric --cipher-algo AES256 -o "$1"
+}
+decrypt() { gpg --batch --quiet --pinentry-mode loopback --passphrase-file "$PASSPHRASE_FILE" -d "$1"; }
+
+# Whole = it decrypts, unpacks, and has the line pg_dump writes when it's done.
+# A dump that was cut off decrypts and unpacks without an error, so that line is what tells them apart.
+whole() {
+  decrypt "$1" 2>/dev/null | gunzip 2>/dev/null | tail -n 20 |
+    grep -cE '^-- PostgreSQL database (cluster )?dump complete$' >/dev/null
+}
+
+save() {   # save <name> <command that writes SQL>...
+  local file="$BACKUP_DIR/$NIGHT.$1.sql.gz.gpg"
+  shift
+  "$@" | gzip | encrypt "$file.partial" || return 1
+  whole "$file.partial" || return 1
+  mv "$file.partial" "$file"
+}
+
+nights_of() {   # sets FILES, oldest first
+  FILES=("$BACKUP_DIR"/????-??-??."$1".sql.gz.gpg)
+  [ -e "${FILES[0]}" ] || FILES=()
+}
+
+trim() {
+  nights_of "$1"
+  local extra=$((${#FILES[@]} - KEEP))
+  [ "$extra" -le 0 ] || rm -f -- "${FILES[@]:0:extra}"
+}
+
+# --- Off-site: one commit on one branch, replaced on each run
+
+g() { (cd "$BACKUP_DIR" && git --git-dir="$WORK/git" --work-tree=. "$@"); }
+
+offsite_head() {   # prints nothing if the branch doesn't exist, fails if nobody can tell
+  local line status=0
+  line=$(g ls-remote --exit-code "$GIT_REMOTE" "refs/heads/$GIT_BRANCH") || status=$?
+  [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || return 1
+  echo "${line%%[[:space:]]*}"
+}
+
+# Brings back what only the off-site copy has, so that the push can't drop it.
+offsite_fetch() {
+  local entries entry path blob
+  g init -q || return 1
+  OFFSITE=$(offsite_head) || return 1
+  [ -n "$OFFSITE" ] || return 0
+  g fetch -q --depth 1 "$GIT_REMOTE" "refs/heads/$GIT_BRANCH" || return 1
+  OFFSITE=$(g rev-parse FETCH_HEAD) || return 1
+  entries=$(g ls-tree -r FETCH_HEAD) || return 1
+  [ -n "$entries" ] || return 0
+  mapfile -t entries <<<"$entries"
+  for entry in "${entries[@]}"; do
+    path=${entry#*$'\t'}
+    [[ $path =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[@A-Za-z0-9_-]+\.sql\.gz\.gpg$ ]] ||
+      { echo "the branch $GIT_BRANCH holds something that isn't a backup: $path" >&2; return 1; }
+  done
+  for entry in "${entries[@]}"; do
+    path=${entry#*$'\t'}
+    blob=${entry%%$'\t'*}
+    blob=${blob##* }
+    if [ -e "$BACKUP_DIR/$path" ]; then
+      # The same night twice, and different: the local one only wins if it's whole.
+      if [ "$(g hash-object "$path")" = "$blob" ] || whole "$BACKUP_DIR/$path"; then continue; fi
+    fi
+    g cat-file blob "$blob" >"$BACKUP_DIR/$path.partial" || return 1
+    mv "$BACKUP_DIR/$path.partial" "$BACKUP_DIR/$path" || return 1
+    echo "brought back from off-site: $path"
+  done
+}
+
+offsite_push() {
+  local file files=()
+  for file in "$BACKUP_DIR"/*.sql.gz.gpg; do
+    [ -e "$file" ] || continue
+    if [ "$(stat -c %s "$file")" -gt $((MAX_FILE_MB * 1024 * 1024)) ]; then
+      problem "${file##*/} is over $MAX_FILE_MB MB, too big for the off-site copy"
+    else
+      files+=("${file##*/}")
+    fi
+  done
+  [ ${#files[@]} -gt 0 ] || return 0
+  g add -f -- "${files[@]}" || return 1
+  g -c user.name=pg-backup -c user.email=pg-backup@localhost -c commit.gpgsign=false \
+    commit -q -m "Backup $NIGHT, ${#files[@]} files" || return 1
+  g push -q --force-with-lease="refs/heads/$GIT_BRANCH:$OFFSITE" "$GIT_REMOTE" "HEAD:refs/heads/$GIT_BRANCH" || return 1
+  [ "$(offsite_head)" = "$(g rev-parse HEAD)" ]
+}
+
+# --- Commands
+
+problem() { PROBLEMS+=("$1"); echo "PROBLEM: $1"; }
+
+finish() {   # every way out of a run ends here
+  local message
+  trap - EXIT
+  rm -rf -- "${WORK:?}"
+  if [ ${#PROBLEMS[@]} -gt 0 ]; then
+    message=$(printf 'Database backup %s has problems:' "$NIGHT"; printf '\n- %s' "${PROBLEMS[@]}")
+    [ -z "$ALERT_COMMAND" ] || "$ALERT_COMMAND" "$message" || echo "the alert couldn't be sent"
+    exit 1
+  fi
+  [ -z "$HEARTBEAT_URL" ] || curl -fsS -m 10 -o /dev/null "$HEARTBEAT_URL" || echo "the heartbeat couldn't be sent"
+  echo "backup $NIGHT is done"
+  exit 0
+}
+
+cmd_run() {
+  local names name saved=() fetched=yes
+  NIGHT=$(date -u +%F) PROBLEMS=() WORK=$(mktemp -d)
+  trap 'problem "the run stopped before the end"; finish' EXIT
+  mkdir -p "$BACKUP_DIR"
+  exec 9>"$BACKUP_DIR/.lock"
+  flock -n 9 || { problem "another run is still going"; finish; }
+  rm -f -- "${BACKUP_DIR:?}"/*.partial
+
+  if save "$USERS" dump_users; then saved+=("$USERS"); else problem "the users weren't saved"; fi
+  names=$(databases) || problem "can't list the databases"
+  mapfile -t names <<<"$names"
+  for name in "${names[@]}"; do
+    [ -n "$name" ] || continue
+    [[ " $SKIP_DATABASES " != *" $name "* ]] || { echo "skipped: $name"; continue; }
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { problem "$name wasn't saved: its name can't be a file name"; continue; }
+    if save "$name" dump_database "$name"; then
+      saved+=("$name")
+      echo "saved: $name"
+    else
+      problem "$name wasn't saved"
+    fi
+  done
+
+  # Fetch before trimming: the nights that come back count too. Only what was saved tonight is trimmed.
+  offsite_fetch || { fetched=no; problem "the off-site copy can't be read, so it wasn't replaced"; }
+  for name in "${saved[@]}"; do trim "$name"; done
+  [ "$fetched" = no ] || offsite_push || problem "the off-site copy wasn't updated"
+  finish
+}
+
+cmd_list() {
+  local file
+  for file in "$BACKUP_DIR"/*.sql.gz.gpg; do
+    [ ! -e "$file" ] || printf '%8s  %s\n' "$(du -h "$file" | cut -f1)" "${file##*/}"
+  done
+}
+
+cmd_verify() {
+  whole "$1" || { echo "NOT whole: $1"; return 1; }
+  echo "whole: $1"
+}
+
+# Stops at the first error and leaves nothing behind.
+load() { decrypt "$1" | gunzip | sql -d "$2" --single-transaction -f - >/dev/null; }
+
+cmd_restore() {
+  local there
+  cmd_verify "$1" || return 1
+  there=$(sql -d "$2" -c "select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname <> 'information_schema' and n.nspname !~ '^pg_'" </dev/null) || return 1
+  [ "$there" -eq 0 ] || { echo "$2 isn't empty, so nothing was restored"; return 1; }
+  load "$1" "$2" || { echo "the restore failed, and $2 is still empty"; return 1; }
+  echo "restored into $2"
+}
+
+# Users that exist already are left alone, passwords included.
+cmd_restore_users() {
+  local text have
+  cmd_verify "$1" || return 1
+  text=$(decrypt "$1" | gunzip) || return 1
+  have=$(sql -d postgres -c 'select quote_ident(rolname) from pg_roles' </dev/null) || return 1
+  awk 'NR == FNR { have[$0]; next }
+    ($1 == "CREATE" || $1 == "ALTER") && $2 == "ROLE" { role = $3; sub(/;$/, "", role); if (role in have) next }
+    1' <(echo "$have") <(echo "$text") | sql -d postgres --single-transaction -f - >/dev/null || return 1
+  echo "the users are back. Next, create the databases:"
+  sed -n 's/^-- createdb/  createdb/p' <<<"$text"
+}
+
+count_rows() {
+  sql -d "$1" -c "select format('select count(*) from %I.%I;', schemaname, tablename) from pg_tables
+    where schemaname <> 'information_schema' and schemaname !~ '^pg_'" </dev/null |
+    sql -d "$1" -f - | awk '{ rows += $1 } END { printf "%d tables, %d rows\n", NR, rows }'
+}
+
+cmd_drill() {
+  local names name file result=0
+  DRILL=$DRILL_PREFIX$$
+  trap 'sql -d postgres -c "drop database if exists $DRILL" </dev/null 2>/dev/null' EXIT
+  nights_of "$USERS"
+  if [ ${#FILES[@]} -gt 0 ] && whole "${FILES[-1]}"; then echo "ok      users"; else echo "FAILED  users"; result=1; fi
+  names=$(databases) || return 1
+  mapfile -t names <<<"$names"
+  for name in "${names[@]}"; do
+    [[ " $SKIP_DATABASES " != *" $name "* ]] || continue
+    nights_of "$name"
+    [ ${#FILES[@]} -gt 0 ] || { echo "FAILED  $name: there's no backup of it"; result=1; continue; }
+    file=${FILES[-1]}
+    sql -d postgres -c "create database $DRILL template template0" </dev/null || return 1
+    if whole "$file" && load "$file" "$DRILL"; then
+      echo "ok      $name, night ${file:${#BACKUP_DIR}+1:10}: $(count_rows "$DRILL")"
+    else
+      echo "FAILED  $name: ${file##*/} can't be restored"
+      result=1
+    fi
+    sql -d postgres -c "drop database $DRILL" </dev/null || return 1
+  done
+  return "$result"
+}
+
+usage() {
+  cat <<'U'
+pg-backup run                        save every database, keep the last nights, update the off-site copy
+pg-backup list                       the backups in the local folder
+pg-backup verify <file>              does it open, and is it whole?
+pg-backup drill                      restore the newest night of every database into a temporary one
+pg-backup restore-users <file>       create the users that are missing
+pg-backup restore <file> <database>  restore into an empty database
+
+Settings: /etc/pg-backup/settings, or the file named in PG_BACKUP_SETTINGS
+U
+}
+
+case "${1:-help} $#" in
+  "run 1" | "list 1" | "drill 1") load_settings; "cmd_$1" ;;
+  "verify 2") load_settings; cmd_verify "$2" ;;
+  "restore-users 2") load_settings; cmd_restore_users "$2" ;;
+  "restore 3") load_settings; cmd_restore "$2" "$3" ;;
+  "help "*) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

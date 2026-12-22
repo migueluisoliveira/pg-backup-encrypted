@@ -1,0 +1,13 @@
+# Read by pg-backup as Bash, so only root should be able to write here.
+BACKUP_DIR=/var/backups/pg-backup
+PASSPHRASE_FILE=/etc/pg-backup/passphrase     # keep a copy away from this server
+KEEP=7                                        # good nights to keep, for each database
+GIT_REMOTE=git@github.com:example/private-backups.git
+GIT_BRANCH=db                                 # holds nothing but backups
+
+# Optional
+SKIP_DATABASES="postgres"                     # everything else is saved
+SKIP_ROWS="execution_data"                    # tables whose rows are left out, such as logs
+HEARTBEAT_URL=                                # called after a night without problems
+ALERT_COMMAND=                                # a program that gets the message as its first argument
+# PG_RUN=(docker exec -i my-postgres)         # if Postgres is only reachable through another command
