@@ -20,8 +20,9 @@ setup() { load helpers; SHOP=$BACKUPS/2026-01-01.shop.sql.gz.gpg; }
 
 one() { psql -XAtd "$1" -c "$2"; }
 
-half_of_shop() {   # decrypts and unpacks without an error, and most rows are missing
-  open_file "$SHOP" | head -c 60000 | gzip |
+# Cut between two rows: it decrypts, unpacks and even restores without an error, and most rows are missing.
+half_of_shop() {
+  open_file "$SHOP" | sed '1500q' | gzip |
     gpg --batch --yes --pinentry-mode loopback --passphrase 'invented passphrase' --symmetric -o "$1"
 }
 
@@ -63,9 +64,12 @@ half_of_shop() {   # decrypts and unpacks without an error, and most rows are mi
   [ "$(one notes 'select count(*) from pages')" -eq 2 ]
 }
 
-@test "half a backup isn't restored, though it opens without an error" {
+@test "half a backup isn't restored, though psql alone takes it without an error" {
   half_of_shop "$BATS_TEST_TMPDIR/half.gpg"
-  open_file "$BATS_TEST_TMPDIR/half.gpg" >/dev/null
+  createdb target
+  open_file "$BATS_TEST_TMPDIR/half.gpg" | psql -Xq -v ON_ERROR_STOP=1 -d target >/dev/null
+  [ "$(one target 'select count(*) < 5000 from orders')" = t ]
+  dropdb target
   createdb target
   run pg-backup restore "$BATS_TEST_TMPDIR/half.gpg" target
   tables=$(one target "select count(*) from pg_tables where schemaname = 'public'")
@@ -107,4 +111,29 @@ half_of_shop() {   # decrypts and unpacks without an error, and most rows are mi
   dropdb forgotten
   [ "$status" -ne 0 ]
   [[ "$output" == *"FAILED  forgotten: there's no backup of it"* ]]
+}
+
+@test "the drill fails when the users weren't saved" {
+  cp -r "$BACKUPS" "$BATS_TEST_TMPDIR/copy"
+  rm "$BATS_TEST_TMPDIR/copy/2026-01-01.@users.sql.gz.gpg"
+  cp "$PG_BACKUP_SETTINGS" "$BATS_TEST_TMPDIR/settings"
+  echo "BACKUP_DIR=$BATS_TEST_TMPDIR/copy" >>"$BATS_TEST_TMPDIR/settings"
+  PG_BACKUP_SETTINGS="$BATS_TEST_TMPDIR/settings" run pg-backup drill
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"FAILED  users"* ]]
+}
+
+@test "the drill is stopped halfway: its database doesn't stay behind" {
+  # A psql that stops the drill at the moment it starts loading.
+  mkdir "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/psql" <<'S'
+#!/bin/bash
+[[ " $* " != *" --single-transaction "* ]] || { pkill -TERM -f 'pg-backup drill'; exit 1; }
+exec /usr/bin/psql "$@"
+S
+  chmod +x "$BATS_TEST_TMPDIR/bin/psql"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run pg-backup drill
+  [ "$status" -ne 0 ]
+  [[ "$output" != *"ok      notes"* ]]
+  [ "$(one postgres "select count(*) from pg_database where datname like 'pg_backup_drill%'")" -eq 0 ]
 }
