@@ -57,12 +57,17 @@ setup() { load helpers; new_folders "$BATS_TEST_TMPDIR"; }
 }
 
 @test "a database name that can't be a file name is reported, not dropped in silence" {
-  createdb "../odd name"
+  createdb "../up"
+  createdb "odd name"   # this one could be saved, and the next night would then refuse the whole off-site copy
   run night 2026-01-01
-  dropdb "../odd name"
+  dropdb "../up"
+  dropdb "odd name"
   [ "$status" -eq 1 ]
+  grep -q "../up wasn't saved" "$ALERTS"
   grep -q "odd name wasn't saved" "$ALERTS"
   [ "$(offsite_nights shop)" = "2026-01-01 " ]
+  offsite >"$BATS_TEST_TMPDIR/files"
+  absent odd "$BATS_TEST_TMPDIR/files"
 }
 
 @test "the last nights are kept, and only those" {
@@ -83,6 +88,15 @@ setup() { load helpers; new_folders "$BATS_TEST_TMPDIR"; }
   for day in 4 5 6 7; do BREAK=shop night 2026-01-0$day || true; done
   [ "$(offsite_nights shop)" = "2026-01-01 2026-01-02 2026-01-03 " ]
   [ "$(offsite_nights notes)" = "2026-01-05 2026-01-06 2026-01-07 " ]
+}
+
+@test "fewer nights to keep, on a night when one database fails: nothing of that one is deleted" {
+  for day in 1 2 3; do night 2026-01-0$day; done
+  setting "KEEP=2"
+  BREAK=shop run night 2026-01-04
+  [ "$status" -eq 1 ]
+  [ "$(offsite_nights notes)" = "2026-01-03 2026-01-04 " ]
+  [ "$(offsite_nights shop)" = "2026-01-01 2026-01-02 2026-01-03 " ]
 }
 
 @test "a lost local folder comes back from off-site instead of emptying it" {
@@ -156,6 +170,17 @@ S
   [ "$status" -eq 1 ]
   [ "$(offsite_nights shop)" = "2026-01-01 " ]
   grep -q "off-site copy wasn't updated" "$ALERTS"
+}
+
+@test "the off-site copy takes the push and doesn't keep it: that isn't a good night" {
+  night 2026-01-01
+  : >"$HEARTBEATS"
+  printf '#!/bin/bash\nread -r old new ref\ngit update-ref "$ref" "$old"\n' >"$REMOTE/hooks/post-receive"
+  chmod +x "$REMOTE/hooks/post-receive"
+  run night 2026-01-02
+  [ "$status" -eq 1 ]
+  grep -q "off-site copy wasn't updated" "$ALERTS"
+  [ ! -s "$HEARTBEATS" ]
 }
 
 @test "a file too big for the off-site copy is reported, and the rest still goes" {
